@@ -1,0 +1,10 @@
+bin/
+dist/
+tmp/
+*.exe
+*.test
+*.out
+coverage.out
+.env
+.env.local
+.DS_Store

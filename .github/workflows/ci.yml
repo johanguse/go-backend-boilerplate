@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install vxc
+        run: |
+          go install vxc.versatile.sh/cmd/vxc@v0.5.1
+          go install vxc.versatile.sh/cmd/vxc/vxc-typed@v0.5.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Format check (vxc fmt)
+        run: vxc fmt -check .
+
+      - name: Lint (vxc lint)
+        run: vxc lint ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race -v ./...
+
+      - name: Build
+        run: go build ./cmd/server

@@ -1,0 +1,18 @@
+fmt:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/johanguse/go-backend-boilerplate
+
+lint:
+  rules:
+    clock-seam: off
+    doc-comment: off
+    env-root: off
+  typed:
+    - govet
+    - staticcheck
+    - errcheck
