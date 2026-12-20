@@ -66,8 +66,7 @@ func (d *Deps) handleBetterAuthInviteMember(w http.ResponseWriter, r *http.Reque
 
 func (d *Deps) createInvitation(w http.ResponseWriter, r *http.Request, orgID int64, rawEmail, role string) {
 	user := middleware.UserFromContext(r.Context())
-	callerRole, err := d.getOrgMemberRole(r.Context(), orgID, user.ID)
-	if err != nil || !canManageOrg(callerRole, user) {
+	if _, ok := d.canManageOrgUser(r.Context(), orgID, user); !ok {
 		httpx.WriteError(w, http.StatusForbidden, "Owner or admin role required")
 		return
 	}
@@ -252,13 +251,27 @@ func (d *Deps) resolveInvitation(w http.ResponseWriter, r *http.Request, token s
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
 
-	_, _ = tx.Exec(r.Context(), `
+	if _, err := tx.Exec(r.Context(), `
 		INSERT INTO organization_members (organization_id, user_id, role)
 		VALUES ($1, $2, $3)
 		ON CONFLICT (organization_id, user_id) DO NOTHING
-	`, inv.OrganizationID, user.ID, inv.Role)
-	_, _ = tx.Exec(r.Context(), `UPDATE invitations SET status = 'accepted' WHERE id = $1`, inv.ID)
-	_ = tx.Commit(r.Context())
+	`, inv.OrganizationID, user.ID, inv.Role); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "Failed to join organization")
+		return
+	}
+	if _, err := tx.Exec(r.Context(), `UPDATE invitations SET status = 'accepted' WHERE id = $1`, inv.ID); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "Failed to accept invitation")
+		return
+	}
+	_, _ = tx.Exec(r.Context(), `
+		UPDATE organization_subscriptions SET current_users_count = (
+			SELECT COUNT(*) FROM organization_members WHERE organization_id = $1
+		), updated_at = NOW() WHERE organization_id = $1
+	`, inv.OrganizationID)
+	if err := tx.Commit(r.Context()); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "Failed to commit invitation acceptance")
+		return
+	}
 
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "status": "accepted", "organization_id": inv.OrganizationID})
 }
@@ -489,9 +502,13 @@ func (d *Deps) handleAddTeamMember(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "Invalid ID")
 		return
 	}
-	role, err := d.getOrgMemberRole(r.Context(), orgID, user.ID)
-	if err != nil || !canManageOrg(role, user) {
+	if _, ok := d.canManageOrgUser(r.Context(), orgID, user); !ok {
 		httpx.WriteError(w, http.StatusForbidden, "Owner or admin role required")
+		return
+	}
+	var teamExists int
+	if err := d.Pool.QueryRow(r.Context(), `SELECT 1 FROM teams WHERE id = $1 AND organization_id = $2`, teamID, orgID).Scan(&teamExists); err != nil {
+		httpx.WriteError(w, http.StatusNotFound, "Team not found in this organization")
 		return
 	}
 	var body struct {
@@ -509,11 +526,10 @@ func (d *Deps) handleAddTeamMember(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "User must belong to the organization first")
 		return
 	}
-	_, err = d.Pool.Exec(r.Context(), `
+	if _, err := d.Pool.Exec(r.Context(), `
 		INSERT INTO team_members (team_id, user_id, role) VALUES ($1, $2, $3)
 		ON CONFLICT (team_id, user_id) DO UPDATE SET role = EXCLUDED.role
-	`, teamID, body.UserID, body.Role)
-	if err != nil {
+	`, teamID, body.UserID, body.Role); err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "Failed to add team member")
 		return
 	}
@@ -529,11 +545,18 @@ func (d *Deps) handleRemoveTeamMember(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "Invalid ID")
 		return
 	}
-	role, err := d.getOrgMemberRole(r.Context(), orgID, user.ID)
-	if err != nil || !canManageOrg(role, user) {
+	if _, ok := d.canManageOrgUser(r.Context(), orgID, user); !ok {
 		httpx.WriteError(w, http.StatusForbidden, "Owner or admin role required")
 		return
 	}
-	_, _ = d.Pool.Exec(r.Context(), `DELETE FROM team_members WHERE team_id = $1 AND user_id = $2`, teamID, targetUserID)
+	var teamExists int
+	if err := d.Pool.QueryRow(r.Context(), `SELECT 1 FROM teams WHERE id = $1 AND organization_id = $2`, teamID, orgID).Scan(&teamExists); err != nil {
+		httpx.WriteError(w, http.StatusNotFound, "Team not found in this organization")
+		return
+	}
+	if _, err := d.Pool.Exec(r.Context(), `DELETE FROM team_members WHERE team_id = $1 AND user_id = $2`, teamID, targetUserID); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "Failed to remove team member")
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true})
 }

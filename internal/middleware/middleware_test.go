@@ -92,8 +92,10 @@ func TestTurnstileVerifier(t *testing.T) {
 	}
 
 	// Configured -> mock siteverify server
+	var seenRemoteIP string
 	mockCF := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
+		seenRemoteIP = r.FormValue("remoteip")
 		if r.FormValue("response") == "good-token" {
 			httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true})
 			return
@@ -113,13 +115,17 @@ func TestTurnstileVerifier(t *testing.T) {
 		t.Fatalf("missing token expected 400, got %d", rec.Code)
 	}
 
-	// Valid token -> 200
+	// Valid token -> 200 and strips port from RemoteAddr
 	req := httptest.NewRequest(http.MethodPost, "/login", nil)
+	req.RemoteAddr = "203.0.113.42:54321"
 	req.Header.Set("x-captcha-response", "good-token")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("valid token expected 200, got %d", rec.Code)
+	}
+	if seenRemoteIP != "203.0.113.42" {
+		t.Fatalf("expected remoteip without port '203.0.113.42', got %q", seenRemoteIP)
 	}
 }
 

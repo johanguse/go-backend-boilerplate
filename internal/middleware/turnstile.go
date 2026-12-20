@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -95,7 +96,11 @@ func (v *TurnstileVerifier) Require() func(http.Handler) http.Handler {
 				httpx.WriteCodedError(w, http.StatusBadRequest, "CAPTCHA_REQUIRED", "Security check is required")
 				return
 			}
-			ok, err := v.Verify(r.Context(), token, r.RemoteAddr)
+			remoteIP := r.RemoteAddr
+			if host, _, err := net.SplitHostPort(remoteIP); err == nil {
+				remoteIP = host
+			}
+			ok, err := v.Verify(r.Context(), token, remoteIP)
 			if err != nil || !ok {
 				httpx.WriteCodedError(w, http.StatusBadRequest, "CAPTCHA_FAILED", "Security check verification failed")
 				return

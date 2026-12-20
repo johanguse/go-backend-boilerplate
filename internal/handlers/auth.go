@@ -98,8 +98,8 @@ func (d *Deps) handleSignUp(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "Valid email is required")
 		return
 	}
-	if len(body.Password) < 8 {
-		httpx.WriteError(w, http.StatusBadRequest, "Password must be at least 8 characters")
+	if len(body.Password) < 8 || len(body.Password) > 72 {
+		httpx.WriteError(w, http.StatusBadRequest, "Password must be between 8 and 72 characters")
 		return
 	}
 	if name == "" {
@@ -239,8 +239,8 @@ func (d *Deps) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteCodedError(w, http.StatusBadRequest, "RESET_PASSWORD_BAD_TOKEN", "Invalid or expired reset token")
 		return
 	}
-	if len(pw) < 8 {
-		httpx.WriteError(w, http.StatusBadRequest, "Password must be at least 8 characters")
+	if len(pw) < 8 || len(pw) > 72 {
+		httpx.WriteError(w, http.StatusBadRequest, "Password must be between 8 and 72 characters")
 		return
 	}
 
@@ -274,8 +274,8 @@ func (d *Deps) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "Invalid JSON payload")
 		return
 	}
-	if len(body.NewPassword) < 8 {
-		httpx.WriteError(w, http.StatusBadRequest, "Password must be at least 8 characters")
+	if len(body.NewPassword) < 8 || len(body.NewPassword) > 72 {
+		httpx.WriteError(w, http.StatusBadRequest, "Password must be between 8 and 72 characters")
 		return
 	}
 	if user.PasswordHash != nil && *user.PasswordHash != "" {
@@ -331,7 +331,10 @@ func (d *Deps) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteCodedError(w, http.StatusBadRequest, "VERIFY_BAD_TOKEN", "Invalid or expired verification token")
 		return
 	}
-	_, _ = d.Pool.Exec(r.Context(), `UPDATE users SET is_verified = TRUE, updated_at = NOW() WHERE id = $1`, userID)
+	if _, err := d.Pool.Exec(r.Context(), `UPDATE users SET is_verified = TRUE, updated_at = NOW() WHERE id = $1`, userID); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "Failed to verify email")
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true, "message": "Email verified successfully"})
 }
 
@@ -357,6 +360,11 @@ func (d *Deps) handleOTPSend(w http.ResponseWriter, r *http.Request) {
 	if user, err := d.loadUserByEmail(r.Context(), email); err == nil && user != nil {
 		userID = &user.ID
 	}
+	// Invalidate prior unexpired OTP codes for this email so codes do not stack.
+	_, _ = d.Pool.Exec(r.Context(), `
+		UPDATE verification_tokens SET used_at = NOW()
+		WHERE email = $1 AND purpose = 'otp_login' AND used_at IS NULL
+	`, email)
 	if err := d.storeTokenHash(r.Context(), userID, email, httpx.SHA256Hex(email+":"+code), "otp_login", 10*time.Minute); err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "Failed to store OTP")
 		return
@@ -383,15 +391,20 @@ func (d *Deps) handleOTPVerify(w http.ResponseWriter, r *http.Request) {
 
 	var tokenID int64
 	err := d.Pool.QueryRow(r.Context(), `
-		SELECT id FROM verification_tokens
-		WHERE email = $1 AND purpose = 'otp_login' AND token_hash = $2 AND used_at IS NULL AND expires_at > NOW()
-		ORDER BY created_at DESC LIMIT 1
+		UPDATE verification_tokens
+		SET used_at = NOW()
+		WHERE id = (
+			SELECT id FROM verification_tokens
+			WHERE email = $1 AND purpose = 'otp_login' AND token_hash = $2 AND used_at IS NULL AND expires_at > NOW()
+			ORDER BY created_at DESC LIMIT 1
+			FOR UPDATE SKIP LOCKED
+		)
+		RETURNING id
 	`, email, httpx.SHA256Hex(email+":"+code)).Scan(&tokenID)
 	if err != nil {
 		httpx.WriteCodedError(w, http.StatusBadRequest, "OTP_INVALID", "Invalid or expired verification code")
 		return
 	}
-	_, _ = d.Pool.Exec(r.Context(), `UPDATE verification_tokens SET used_at = NOW() WHERE id = $1`, tokenID)
 
 	user, err := d.loadUserByEmail(r.Context(), email)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -400,10 +413,16 @@ func (d *Deps) handleOTPVerify(w http.ResponseWriter, r *http.Request) {
 			INSERT INTO users (email, name, role, status, is_active, is_verified)
 			VALUES ($1, $2, 'user', 'active', TRUE, TRUE)
 			RETURNING `+userSelectCols, email, name))
-	} else if err == nil && !user.IsVerified {
-		_, _ = d.Pool.Exec(r.Context(), `UPDATE users SET is_verified = TRUE, updated_at = NOW() WHERE id = $1`, user.ID)
-		user.IsVerified = true
-		user.EmailVerified = true
+	} else if err == nil && user != nil {
+		if !user.IsActive {
+			httpx.WriteCodedError(w, http.StatusForbidden, "ACCOUNT_INACTIVE", "Account is inactive")
+			return
+		}
+		if !user.IsVerified {
+			_, _ = d.Pool.Exec(r.Context(), `UPDATE users SET is_verified = TRUE, updated_at = NOW() WHERE id = $1`, user.ID)
+			user.IsVerified = true
+			user.EmailVerified = true
+		}
 	}
 	if err != nil || user == nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "Failed to authenticate user")
@@ -736,16 +755,20 @@ func (d *Deps) storeTokenHash(ctx context.Context, userID *int64, email, hash, p
 }
 
 func (d *Deps) consumeVerificationToken(ctx context.Context, rawToken, purpose string) (int64, error) {
-	var tokenID int64
 	var userID *int64
 	err := d.Pool.QueryRow(ctx, `
-		SELECT id, user_id FROM verification_tokens
-		WHERE token_hash = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > NOW()
-		ORDER BY created_at DESC LIMIT 1
-	`, httpx.SHA256Hex(rawToken), purpose).Scan(&tokenID, &userID)
+		UPDATE verification_tokens
+		SET used_at = NOW()
+		WHERE id = (
+			SELECT id FROM verification_tokens
+			WHERE token_hash = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > NOW()
+			ORDER BY created_at DESC LIMIT 1
+			FOR UPDATE SKIP LOCKED
+		)
+		RETURNING user_id
+	`, httpx.SHA256Hex(rawToken), purpose).Scan(&userID)
 	if err != nil || userID == nil {
 		return 0, errors.New("invalid or expired token")
 	}
-	_, _ = d.Pool.Exec(ctx, `UPDATE verification_tokens SET used_at = NOW() WHERE id = $1`, tokenID)
 	return *userID, nil
 }

@@ -282,6 +282,15 @@ func (d *Deps) handleGenerateContent(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "prompt is required")
 		return
 	}
+	if body.TemplateID != nil {
+		var tplExists int
+		if err := d.Pool.QueryRow(r.Context(), `
+			SELECT 1 FROM ai_content_templates WHERE id = $1 AND organization_id = $2
+		`, *body.TemplateID, orgID).Scan(&tplExists); err != nil {
+			httpx.WriteError(w, http.StatusNotFound, "Template not found in this organization")
+			return
+		}
+	}
 	output, tokens, err := d.AI.Complete(r.Context(), "You are a concise, high-quality SaaS content assistant.", body.Prompt)
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadGateway, err.Error())

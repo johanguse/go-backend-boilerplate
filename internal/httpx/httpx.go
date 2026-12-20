@@ -75,6 +75,11 @@ func SafeRedirectPath(raw, fallback string) string {
 	if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "//") || strings.Contains(trimmed, `\`) {
 		return fallback
 	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return fallback
+		}
+	}
 	return trimmed
 }
 
