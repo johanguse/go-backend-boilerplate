@@ -347,20 +347,44 @@ func (d *Deps) handleBetterAuthRemoveMember(w http.ResponseWriter, r *http.Reque
 	d.removeOrgMember(w, r, body.OrganizationID, body.MemberID)
 }
 
+func (d *Deps) resolveOrgMember(r *http.Request, orgID, memberOrUserID int64) (int64, string, error) {
+	var rowID int64
+	var role string
+	err := d.Pool.QueryRow(r.Context(), `
+		SELECT id, role FROM organization_members WHERE organization_id = $1 AND id = $2
+	`, orgID, memberOrUserID).Scan(&rowID, &role)
+	if err == nil {
+		return rowID, role, nil
+	}
+	err = d.Pool.QueryRow(r.Context(), `
+		SELECT id, role FROM organization_members WHERE organization_id = $1 AND user_id = $2
+	`, orgID, memberOrUserID).Scan(&rowID, &role)
+	return rowID, role, err
+}
+
 func (d *Deps) removeOrgMember(w http.ResponseWriter, r *http.Request, orgID, memberID int64) {
 	user := middleware.UserFromContext(r.Context())
-	role, err := d.getOrgMemberRole(r.Context(), orgID, user.ID)
-	if err != nil || !canManageOrg(role, user) {
+	if _, ok := d.canManageOrgUser(r.Context(), orgID, user); !ok {
 		httpx.WriteError(w, http.StatusForbidden, "Owner or admin role required")
 		return
 	}
+	targetID, targetRole, err := d.resolveOrgMember(r, orgID, memberID)
+	if err != nil || targetRole == "owner" {
+		httpx.WriteError(w, http.StatusBadRequest, "Member not found or cannot remove owner")
+		return
+	}
 	tag, err := d.Pool.Exec(r.Context(), `
-		DELETE FROM organization_members WHERE organization_id = $1 AND (id = $2 OR user_id = $2) AND role != 'owner'
-	`, orgID, memberID)
+		DELETE FROM organization_members WHERE id = $1 AND organization_id = $2 AND role != 'owner'
+	`, targetID, orgID)
 	if err != nil || tag.RowsAffected() == 0 {
 		httpx.WriteError(w, http.StatusBadRequest, "Member not found or cannot remove owner")
 		return
 	}
+	_, _ = d.Pool.Exec(r.Context(), `
+		UPDATE organization_subscriptions SET current_users_count = (
+			SELECT COUNT(*) FROM organization_members WHERE organization_id = $1
+		), updated_at = NOW() WHERE organization_id = $1
+	`, orgID)
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
@@ -379,14 +403,28 @@ func (d *Deps) handleBetterAuthUpdateMemberRole(w http.ResponseWriter, r *http.R
 		httpx.WriteError(w, http.StatusBadRequest, "Invalid role")
 		return
 	}
-	callerRole, err := d.getOrgMemberRole(r.Context(), body.OrganizationID, user.ID)
-	if err != nil || !canManageOrg(callerRole, user) {
+	callerRole, ok := d.canManageOrgUser(r.Context(), body.OrganizationID, user)
+	if !ok {
 		httpx.WriteError(w, http.StatusForbidden, "Owner or admin role required")
 		return
 	}
+	isPlatformAdmin := user.IsSuperuser || user.Role == "admin"
+	if body.Role == "owner" && callerRole != "owner" && !isPlatformAdmin {
+		httpx.WriteError(w, http.StatusForbidden, "Only the organization owner can assign the owner role")
+		return
+	}
+	targetID, targetRole, err := d.resolveOrgMember(r, body.OrganizationID, body.MemberID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusNotFound, "Member not found")
+		return
+	}
+	if targetRole == "owner" && callerRole != "owner" && !isPlatformAdmin {
+		httpx.WriteError(w, http.StatusForbidden, "Cannot modify the organization owner's role")
+		return
+	}
 	_, err = d.Pool.Exec(r.Context(), `
-		UPDATE organization_members SET role = $1 WHERE organization_id = $2 AND (id = $3 OR user_id = $3)
-	`, body.Role, body.OrganizationID, body.MemberID)
+		UPDATE organization_members SET role = $1 WHERE id = $2 AND organization_id = $3
+	`, body.Role, targetID, body.OrganizationID)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "Failed to update role")
 		return

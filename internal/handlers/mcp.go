@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -84,6 +85,9 @@ func (d *Deps) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch req.Method {
+	case "notifications/initialized", "notifications/cancelled":
+		w.WriteHeader(http.StatusNoContent)
+		return
 	case "initialize":
 		httpx.WriteJSON(w, http.StatusOK, mcpResponse{
 			JSONRPC: "2.0",
@@ -134,6 +138,10 @@ func (d *Deps) handleMCP(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 	default:
+		if strings.HasPrefix(req.Method, "notifications/") && req.ID == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		httpx.WriteJSON(w, http.StatusOK, mcpResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,

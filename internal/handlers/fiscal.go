@@ -185,20 +185,22 @@ func (d *Deps) handleGetNFSe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Deps) handleFiscalWebhook(w http.ResponseWriter, r *http.Request) {
+	if d.Cfg.FiscalWebhookSecret == "" {
+		httpx.WriteError(w, http.StatusServiceUnavailable, "Fiscal webhook secret is not configured")
+		return
+	}
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "Failed to read webhook body")
 		return
 	}
-	if d.Cfg.FiscalWebhookSecret != "" {
-		sig := strings.TrimPrefix(strings.TrimSpace(r.Header.Get("X-Webhook-Signature")), "sha256=")
-		mac := hmac.New(sha256.New, []byte(d.Cfg.FiscalWebhookSecret))
-		mac.Write(rawBody)
-		expected := hex.EncodeToString(mac.Sum(nil))
-		if !hmac.Equal([]byte(sig), []byte(expected)) {
-			httpx.WriteError(w, http.StatusUnauthorized, "Invalid fiscal webhook signature")
-			return
-		}
+	sig := strings.TrimPrefix(strings.TrimSpace(r.Header.Get("X-Webhook-Signature")), "sha256=")
+	mac := hmac.New(sha256.New, []byte(d.Cfg.FiscalWebhookSecret))
+	mac.Write(rawBody)
+	expected := hex.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(sig), []byte(expected)) {
+		httpx.WriteError(w, http.StatusUnauthorized, "Invalid fiscal webhook signature")
+		return
 	}
 	var payload struct {
 		ExternalID string  `json:"id"`
@@ -206,12 +208,19 @@ func (d *Deps) handleFiscalWebhook(w http.ResponseWriter, r *http.Request) {
 		PDFURL     *string `json:"pdf_url"`
 		XMLURL     *string `json:"xml_url"`
 	}
-	if err := json.Unmarshal(rawBody, &payload); err == nil && payload.ExternalID != "" {
-		_, _ = d.Pool.Exec(r.Context(), `
+	if err := json.Unmarshal(rawBody, &payload); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	if payload.ExternalID != "" {
+		if _, err := d.Pool.Exec(r.Context(), `
 			UPDATE fiscal_nfse_invoices
 			SET status = COALESCE(NULLIF($1,''), status), pdf_url = COALESCE($2, pdf_url), xml_url = COALESCE($3, xml_url), updated_at = NOW()
 			WHERE external_id = $4
-		`, payload.Status, payload.PDFURL, payload.XMLURL, payload.ExternalID)
+		`, payload.Status, payload.PDFURL, payload.XMLURL, payload.ExternalID); err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "Failed to update invoice status")
+			return
+		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"received": true})
 }

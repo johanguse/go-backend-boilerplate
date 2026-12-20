@@ -3,15 +3,18 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/stripe/stripe-go/v82"
 	billingportal "github.com/stripe/stripe-go/v82/billingportal/session"
 	checkoutsession "github.com/stripe/stripe-go/v82/checkout/session"
@@ -276,7 +279,7 @@ func (d *Deps) resolvePlanAndPrice(ctx context.Context, planName, cycle, explici
 			SELECT id, name, display_name, price_monthly_usd, price_yearly_usd,
 			       stripe_price_id_monthly, stripe_price_id_yearly, max_projects, max_users, max_storage_gb
 			FROM subscription_plans
-			WHERE stripe_price_id_monthly = $1 OR stripe_price_id_yearly = $1
+			WHERE (stripe_price_id_monthly = $1 OR stripe_price_id_yearly = $1) AND is_active = TRUE
 			LIMIT 1
 		`, explicitPriceID).Scan(
 			&p.ID, &p.Name, &p.DisplayName, &p.PriceMonthlyUSD, &p.PriceYearlyUSD,
@@ -287,7 +290,13 @@ func (d *Deps) resolvePlanAndPrice(ctx context.Context, planName, cycle, explici
 		return nil, "", fmt.Errorf("plan not found")
 	}
 	priceID := explicitPriceID
-	if priceID == "" {
+	if priceID != "" {
+		matchesMonthly := p.StripePriceIDMonthly != nil && *p.StripePriceIDMonthly == priceID
+		matchesYearly := p.StripePriceIDYearly != nil && *p.StripePriceIDYearly == priceID
+		if !matchesMonthly && !matchesYearly {
+			return &p, "", fmt.Errorf("price ID does not match plan %s", p.Name)
+		}
+	} else {
 		if cycle == "yearly" && p.StripePriceIDYearly != nil {
 			priceID = *p.StripePriceIDYearly
 		} else if p.StripePriceIDMonthly != nil {
@@ -378,8 +387,8 @@ func (d *Deps) handleCreateCheckout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	returnPath := httpx.SafeRedirectPath(body.ReturnTo, "/settings/billing")
-	successURL := fmt.Sprintf("%s%s?success=true&session_id={CHECKOUT_SESSION_ID}", d.Cfg.FrontendURL, returnPath)
-	cancelURL := fmt.Sprintf("%s%s?canceled=true", d.Cfg.FrontendURL, returnPath)
+	successURL := appendQueryParams(d.Cfg.FrontendURL+returnPath, "success=true&session_id={CHECKOUT_SESSION_ID}")
+	cancelURL := appendQueryParams(d.Cfg.FrontendURL+returnPath, "canceled=true")
 
 	params := &stripe.CheckoutSessionParams{
 		Customer:   stripe.String(customerID),
@@ -717,7 +726,7 @@ func (d *Deps) handleCreateBillingPortal(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	returnURL := d.Cfg.FrontendURL + "/settings/billing"
-	if raw := r.URL.Query().Get("return_url"); strings.HasPrefix(raw, d.Cfg.FrontendURL) {
+	if raw := r.URL.Query().Get("return_url"); isSameOriginURL(raw, d.Cfg.FrontendURL) {
 		returnURL = raw
 	}
 	sess, err := billingportal.New(&stripe.BillingPortalSessionParams{
@@ -790,7 +799,9 @@ func (d *Deps) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sigHeader := r.Header.Get("Stripe-Signature")
-	event, err := webhook.ConstructEvent(payload, sigHeader, d.Cfg.StripeWebhookSecret)
+	event, err := webhook.ConstructEventWithOptions(payload, sigHeader, d.Cfg.StripeWebhookSecret, webhook.ConstructEventOptions{
+		IgnoreAPIVersionMismatch: true,
+	})
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "Invalid Stripe signature")
 		return
@@ -807,8 +818,13 @@ func (d *Deps) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		RETURNING event_id
 	`, event.ID, string(event.Type)).Scan(&claimed)
 	if err != nil {
-		// Already processed or currently processing -> ack 200 idempotently
-		httpx.WriteJSON(w, http.StatusOK, map[string]any{"received": true, "duplicate": true})
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Already processed or currently processing -> ack 200 idempotently
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{"received": true, "duplicate": true})
+			return
+		}
+		slog.Error("stripe.webhook_dedup_db_error", "event_id", event.ID, "err", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "Failed to record webhook event")
 		return
 	}
 
@@ -957,5 +973,29 @@ func (d *Deps) syncStripeSubscription(ctx context.Context, orgID int64, sub *str
 
 	if planName != "" && billing.IsEntitledStatus(string(sub.Status)) {
 		_, _ = d.Pool.Exec(ctx, `UPDATE organizations SET plan = $1, updated_at = NOW() WHERE id = $2`, planName, orgID)
+	} else if sub.Status == stripe.SubscriptionStatusCanceled {
+		_, _ = d.Pool.Exec(ctx, `UPDATE organizations SET plan = 'free', updated_at = NOW() WHERE id = $1`, orgID)
 	}
+}
+
+func isSameOriginURL(raw, base string) bool {
+	if strings.TrimSpace(raw) == "" || strings.TrimSpace(base) == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
+		return false
+	}
+	b, err := url.Parse(base)
+	if err != nil || b.Scheme == "" || b.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, b.Scheme) && strings.EqualFold(u.Host, b.Host)
+}
+
+func appendQueryParams(rawURL, extraQuery string) string {
+	if strings.Contains(rawURL, "?") {
+		return rawURL + "&" + extraQuery
+	}
+	return rawURL + "?" + extraQuery
 }

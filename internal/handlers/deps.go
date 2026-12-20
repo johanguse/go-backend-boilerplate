@@ -81,6 +81,10 @@ func (d *Deps) setSessionCookie(w http.ResponseWriter, token string) {
 }
 
 func (d *Deps) clearSessionCookie(w http.ResponseWriter) {
+	sameSite := http.SameSiteLaxMode
+	if d.Cfg.IsProduction() {
+		sameSite = http.SameSiteNoneMode
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     d.Cfg.SessionCookieName,
 		Value:    "",
@@ -89,6 +93,7 @@ func (d *Deps) clearSessionCookie(w http.ResponseWriter) {
 		Expires:  time.Unix(0, 0),
 		HttpOnly: true,
 		Secure:   d.Cfg.IsProduction(),
+		SameSite: sameSite,
 	})
 }
 
@@ -105,4 +110,18 @@ func canManageOrg(role string, u *models.User) bool {
 		return true
 	}
 	return role == "owner" || role == "admin"
+}
+
+func (d *Deps) canManageOrgUser(ctx context.Context, orgID int64, u *models.User) (string, bool) {
+	if u == nil {
+		return "", false
+	}
+	role, err := d.getOrgMemberRole(ctx, orgID, u.ID)
+	if u.IsSuperuser || u.Role == "admin" {
+		return role, true
+	}
+	if err != nil {
+		return "", false
+	}
+	return role, canManageOrg(role, u)
 }
