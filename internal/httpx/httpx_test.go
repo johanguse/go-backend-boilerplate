@@ -16,6 +16,8 @@ func TestSafeRedirectPath(t *testing.T) {
 		{"https://evil.com/phish", "/", "/"},
 		{"//evil.com/phish", "/", "/"},
 		{`/\evil.com`, "/", "/"},
+		{"/\t/evil.com", "/", "/"},
+		{"/dashboard\r\nSet-Cookie: a=b", "/", "/"},
 		{"", "/home", "/home"},
 	}
 	for _, tc := range cases {

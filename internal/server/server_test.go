@@ -56,6 +56,13 @@ func TestCoreEndpointsAndOpenAPI(t *testing.T) {
 			t.Errorf("GET %s without auth expected 401, got %d", path, rec.Code)
 		}
 	}
+
+	// Unknown routes return structured JSON 404
+	rec404 := httptest.NewRecorder()
+	router.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/does-not-exist", nil))
+	if rec404.Code != http.StatusNotFound {
+		t.Errorf("unknown route expected 404, got %d", rec404.Code)
+	}
 }
 
 func TestMCPEndpoint(t *testing.T) {
@@ -97,5 +104,15 @@ func TestMCPEndpoint(t *testing.T) {
 	})
 	if healthRes["error"] != nil {
 		t.Fatalf("health_status tool failed: %+v", healthRes["error"])
+	}
+
+	// Standard MCP client notification after initialize must succeed with 204 No Content
+	notifRaw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+	notifRec := httptest.NewRecorder()
+	notifReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(notifRaw))
+	notifReq.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(notifRec, notifReq)
+	if notifRec.Code != http.StatusNoContent {
+		t.Fatalf("MCP notifications/initialized expected 204, got %d (%s)", notifRec.Code, notifRec.Body.String())
 	}
 }
